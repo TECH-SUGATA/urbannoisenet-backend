@@ -4,7 +4,8 @@ Endpoints
   GET  /          basic status
   GET  /health    status, the sound classes the model can recognise, and whether accounts are set up
   POST /auth/signup, POST /auth/login, GET /auth/me   accounts stored in Turso (see auth.py)
-  POST /classify  multipart form: file (WAV recommended), optional lat, lng
+  POST /classify  multipart form: file (WAV), optional lat, lng, share, cal_offset (see civic.py for the rest)
+  Community: /map/cells, /events, /zones, /complaints, /analytics
 """
 import io
 import os
@@ -15,9 +16,14 @@ import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 import auth
+import civic
+import rules
+from acoustics import SILENCE_DBFS, a_weighted_levels
+from store import now, q, zone_at
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 model = joblib.load(os.path.join(BASE, "noise_classifier_model.pkl"))
@@ -28,16 +34,18 @@ MAX_BYTES = 10 * 1024 * 1024
 # Phone mics are uncalibrated. 94 dB SPL is the usual reference for a full-scale
 # reading of -0 dBFS on a MEMS mic at 1 Pa; change MIC_REF_DB after you calibrate.
 MIC_REF_DB = float(os.getenv("MIC_REF_DB", "94"))
+UNCERTAIN_BELOW = float(os.getenv("UNCERTAIN_BELOW", "40"))  # % confidence under which we say "not sure"
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 
-app = FastAPI(title="UrbanNoiseNet API", version="1.2.0")
+app = FastAPI(title="UrbanNoiseNet API", version="1.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 app.include_router(auth.router)
+app.include_router(civic.router)
 
 
 @app.exception_handler(RequestValidationError)
@@ -68,22 +76,8 @@ def health():
     return {"status": "ok", "version": app.version, "classes": classes(), "auth": auth.configured()}
 
 
-@app.post("/classify")
-async def classify(
-    file: UploadFile | None = File(None),
-    audio: UploadFile | None = File(None),  # accepted so older clients still work
-    lat: float | None = Form(None),
-    lng: float | None = Form(None),
-):
-    upload = file or audio
-    if upload is None:
-        raise HTTPException(422, "Send the audio as the form field 'file'.")
-    data = await upload.read()
-    if not data:
-        raise HTTPException(400, "The audio file is empty.")
-    if len(data) > MAX_BYTES:
-        raise HTTPException(413, "The audio file is too large (10 MB max).")
-
+def analyse(data: bytes) -> dict:
+    """CPU-bound part of /classify (runs in a worker thread so it never blocks other requests)."""
     try:
         y, sr = librosa.load(io.BytesIO(data), sr=SR, mono=True, duration=4)
     except Exception:
@@ -100,21 +94,83 @@ async def classify(
         {"label": str(n), "confidence": round(float(proba[i]) * 100, 2)}
         for n, i in list(zip(names, order))[:3]
     ]
+    return {"top": top, "levels": a_weighted_levels(y, sr), "peak_dbfs": to_db(float(np.max(np.abs(y))))}
 
-    rms = float(np.sqrt(np.mean(y**2)))
-    peak = float(np.max(np.abs(y)))
-    level = round(to_db(rms) + MIC_REF_DB, 1)
-    peak_est = round(to_db(peak) + MIC_REF_DB, 1)
-    severity = "critical" if level >= 90 else "warning" if level >= 75 else "normal"
+
+@app.post("/classify")
+async def classify(
+    file: UploadFile | None = File(None),
+    audio: UploadFile | None = File(None),  # accepted so older clients still work
+    lat: float | None = Form(None),
+    lng: float | None = Form(None),
+    share: bool = Form(False),              # opt in to the anonymous community map
+    cal_offset: float | None = Form(None),  # this phone's calibration: dB SPL at 0 dBFS
+):
+    upload = file or audio
+    if upload is None:
+        raise HTTPException(422, "Send the audio as the form field 'file'.")
+    if (lat is None) != (lng is None) or (lat is not None and not (-90 <= lat <= 90 and -180 <= lng <= 180)):
+        raise HTTPException(422, "lat and lng must be sent together and be valid coordinates.")
+    if cal_offset is not None and not 40 <= cal_offset <= 140:
+        raise HTTPException(422, "cal_offset must be between 40 and 140.")
+    data = await upload.read()
+    if not data:
+        raise HTTPException(400, "The audio file is empty.")
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "The audio file is too large (10 MB max).")
+
+    r = await run_in_threadpool(analyse, data)
+    top, lv = r["top"], r["levels"]
+    offset = MIC_REF_DB if cal_offset is None else cal_offset
+    level = round(lv["laeq"] + offset, 1)
+    too_quiet = lv["laeq"] < SILENCE_DBFS
+    uncertain = too_quiet or top[0]["confidence"] < UNCERTAIN_BELOW
+    reason = "too_quiet" if too_quiet else "low_confidence" if uncertain else None
+    peak_est = round(r["peak_dbfs"] + offset, 1)
+
+    zone = limit = None
+    if lat is not None:
+        try:  # zones are optional: if the database is down, classification still works
+            zone = await zone_at(lat, lng)
+        except HTTPException:
+            zone = None
+    ts = now()
+    if zone:
+        limit = rules.limit_for(zone["zone_type"], ts)
+
+    shared = False
+    if share and lat is not None and not too_quiet:
+        try:
+            await q(
+                "INSERT INTO readings (ts, lat, lng, level_db, peak_db, label, confidence, calibrated, zone_id, limit_db, exceeded) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                [ts, round(lat, 3), round(lng, 3), level, peak_est, "unknown" if uncertain else top[0]["label"],
+                 top[0]["confidence"], int(cal_offset is not None), zone["id"] if zone else None, limit,
+                 int(limit is not None and level > limit)],
+            )
+            shared = True
+        except HTTPException:
+            shared = False
 
     return {
         "classification": top[0]["label"],
         "confidence": top[0]["confidence"],
         "top3": top,
-        "level_db_est": level,       # estimated average level (uncalibrated)
-        "peak_db_est": peak_est,     # estimated peak level (uncalibrated)
-        "peak_db": peak_est,         # kept for older clients
-        "peak_dbfs": round(to_db(peak), 1),
-        "severity": severity,
+        "uncertain": uncertain,
+        "uncertain_reason": reason,
+        "level_db_est": level,        # A-weighted average level (LAeq) in dB(A), estimated
+        "lamax_db_est": round(lv["lamax"] + offset, 1),
+        "l10_db_est": round(lv["l10"] + offset, 1),
+        "l90_db_est": round(lv["l90"] + offset, 1),
+        "laeq_dbfs": round(lv["laeq"], 1),   # use with a reference meter: cal_offset = reference_dBA - laeq_dbfs
+        "peak_db_est": peak_est,
+        "peak_db": peak_est,          # kept for older clients
+        "peak_dbfs": round(r["peak_dbfs"], 1),
+        "calibrated": cal_offset is not None,
+        "uncertainty_db": 3 if cal_offset is not None else 6,
+        "severity": rules.severity(level, limit),
+        "zone": None if not zone else {"id": zone["id"], "name": zone["name"], "type": zone["zone_type"],
+                                       "limit_db": limit, "over_by_db": round(level - limit, 1)},
+        "shared": shared,
         "gps": {"lat": lat, "lng": lng},
     }

@@ -210,3 +210,32 @@ async def me(authorization: str | None = Header(None)):
     if not rows:
         raise HTTPException(401, "Please log in again.")
     return {"user": public(rows[0])}
+
+
+# ---------- dependencies for other routers ----------
+async def user_from_header(authorization: str | None) -> dict | None:
+    """Return the logged-in user for an Authorization header, or None if missing/invalid."""
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    if not token:
+        return None
+    await _ready()
+    try:
+        uid = int(jwt.decode(token, _secret(), algorithms=["HS256"])["sub"])
+    except Exception:
+        return None
+    rows = await _query("SELECT id, name, email, role FROM users WHERE id = ?", [uid])
+    return rows[0] if rows else None
+
+
+async def require_user(authorization: str | None = Header(None)) -> dict:
+    user = await user_from_header(authorization)
+    if not user:
+        raise HTTPException(401, "Please log in again.")
+    return user
+
+
+async def require_officer(authorization: str | None = Header(None)) -> dict:
+    user = await require_user(authorization)
+    if user["role"] != "officer":
+        raise HTTPException(403, "Only officers can do this.")
+    return user
