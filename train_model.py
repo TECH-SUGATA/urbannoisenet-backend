@@ -1,64 +1,111 @@
-"""Retrain the UrbanNoiseNet classifier on UrbanSound8K with the OFFICIAL folds.
+"""Train the UrbanNoiseNet classifier on UrbanSound8K using the OFFICIAL 10 folds.
 
-Usage:
-    python train_model.py /path/to/UrbanSound8K
+    python train_model.py /path/to/UrbanSound8K [--out DIR] [--only hgb|rf] [--quick] [--dataset-name NAME]
 
-Why official folds: clips cut from the same recording sit in the same fold, so a
-random 80/20 split leaks near-duplicate audio into the test set and inflates accuracy.
+Why official folds: clips cut from one recording share a fold. A random split would put near-duplicates
+in both train and test and inflate accuracy. Here each fold is held out once, and the reported number is
+the mean over the 10 held-out folds.
 
-Outputs (next to this script): noise_classifier_model.pkl, label_encoder.pkl, metrics.txt
+Writes into --out (default: next to this script):
+  noise_classifier_model.pkl, label_encoder.pkl, model_meta.json, metrics.txt
+Copy the first three into the backend repo (same folder as main.py) to deploy the new model.
 """
+import argparse
+import json
 import os
-import sys
+from datetime import datetime, timezone
 
 import joblib
 import librosa
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report
+import sklearn
+from joblib import Parallel, delayed
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from sklearn.preprocessing import LabelEncoder
 
-SR, N_MFCC = 22050, 40          # keep identical to main.py
-root = sys.argv[1] if len(sys.argv) > 1 else "UrbanSound8K"
-out = os.path.dirname(os.path.abspath(__file__))
+from features import SR, V2, extract
 
-meta = pd.read_csv(os.path.join(root, "metadata", "UrbanSound8K.csv"))
-X, y, folds = [], [], []
-for i, row in meta.iterrows():
-    path = os.path.join(root, "audio", f"fold{row['fold']}", row["slice_file_name"])
+ap = argparse.ArgumentParser()
+ap.add_argument("root", nargs="?", default="UrbanSound8K")
+ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__)))
+ap.add_argument("--only", choices=["hgb", "rf"])
+ap.add_argument("--quick", action="store_true", help="tiny models, for smoke tests only")
+ap.add_argument("--dataset-name", default="UrbanSound8K")
+ap.add_argument("--jobs", type=int, default=-1)
+args = ap.parse_args()
+
+meta_df = pd.read_csv(os.path.join(args.root, "metadata", "UrbanSound8K.csv"))
+
+
+def features_for(row):
+    path = os.path.join(args.root, "audio", f"fold{row.fold}", row.slice_file_name)
     try:
-        sig, _ = librosa.load(path, sr=SR, mono=True, duration=4)
-        X.append(np.mean(librosa.feature.mfcc(y=sig, sr=SR, n_mfcc=N_MFCC).T, axis=0))
-        y.append(row["class"])
-        folds.append(row["fold"])
+        y, _ = librosa.load(path, sr=SR, mono=True, duration=4)
+        return extract(y, SR, V2), row["class"], row.fold
     except Exception as e:
         print("skip", path, e)
-    if i % 500 == 0:
-        print(f"features {i}/{len(meta)}")
+        return None
 
-X, folds = np.array(X), np.array(folds)
+
+print(f"extracting features from {len(meta_df)} clips ...")
+rows = Parallel(n_jobs=args.jobs, verbose=5)(delayed(features_for)(r) for _, r in meta_df.iterrows())
+rows = [r for r in rows if r]
+X = np.array([r[0] for r in rows])
 le = LabelEncoder()
-y = le.fit_transform(y)
+y = le.fit_transform([r[1] for r in rows])
+folds = np.array([r[2] for r in rows])
+print(f"{len(y)} clips, {X.shape[1]} features, classes: {list(le.classes_)}")
 
-def forest():
-    return RandomForestClassifier(n_estimators=300, n_jobs=-1, random_state=42)
+CANDIDATES = {
+    "hgb": lambda: HistGradientBoostingClassifier(
+        max_iter=40 if args.quick else 300, learning_rate=0.08, l2_regularization=1.0,
+        class_weight="balanced", random_state=42),
+    "rf": lambda: RandomForestClassifier(
+        n_estimators=50 if args.quick else 300, min_samples_leaf=2, class_weight="balanced_subsample",
+        n_jobs=-1, random_state=42),
+}
+names = [args.only] if args.only else list(CANDIDATES)
 
-# 10-fold evaluation: each fold is held out once
-scores = []
-for f in sorted(set(folds)):
-    clf = forest().fit(X[folds != f], y[folds != f])
-    scores.append(accuracy_score(y[folds == f], clf.predict(X[folds == f])))
-    print(f"fold {f}: {scores[-1]:.4f}")
+results = {}
+for name in names:
+    scores, pred = [], np.zeros_like(y)
+    for f in sorted(set(folds)):
+        clf = CANDIDATES[name]().fit(X[folds != f], y[folds != f])
+        pred[folds == f] = clf.predict(X[folds == f])
+        scores.append(accuracy_score(y[folds == f], pred[folds == f]))
+        print(f"[{name}] held-out fold {f}: {scores[-1]:.4f}")
+    results[name] = {"scores": scores, "pred": pred}
+    print(f"[{name}] mean {np.mean(scores):.4f} +/- {np.std(scores):.4f}")
 
-# Detailed report on the last fold, then train the final model on everything
-last = max(folds)
-clf = forest().fit(X[folds != last], y[folds != last])
-report = classification_report(y[folds == last], clf.predict(X[folds == last]), target_names=le.classes_)
-final = forest().fit(X, y)
+best = max(results, key=lambda n: np.mean(results[n]["scores"]))
+scores, pred = results[best]["scores"], results[best]["pred"]
+final = CANDIDATES[best]().fit(X, y)
 
-joblib.dump(final, os.path.join(out, "noise_classifier_model.pkl"))
-joblib.dump(le, os.path.join(out, "label_encoder.pkl"))
-summary = f"10-fold mean accuracy: {np.mean(scores):.4f} (+/- {np.std(scores):.4f})\nClasses: {list(le.classes_)}\n\nFold {last} report:\n{report}"
-open(os.path.join(out, "metrics.txt"), "w").write(summary)
-print(summary)
+os.makedirs(args.out, exist_ok=True)
+model_path = os.path.join(args.out, "noise_classifier_model.pkl")
+joblib.dump(final, model_path, compress=3)
+joblib.dump(le, os.path.join(args.out, "label_encoder.pkl"))
+size_mb = round(os.path.getsize(model_path) / 1e6, 2)
+
+report = classification_report(y, pred, target_names=le.classes_, output_dict=True, zero_division=0)
+meta = {
+    "feature_version": V2, "sr": SR, "model": best, "classes": [str(c) for c in le.classes_],
+    "dataset": args.dataset_name, "evaluation": "leave-one-official-fold-out",
+    "accuracy_mean": round(float(np.mean(scores)), 4), "accuracy_std": round(float(np.std(scores)), 4),
+    "fold_accuracy": [round(float(s), 4) for s in scores],
+    "candidates": {n: round(float(np.mean(r["scores"])), 4) for n, r in results.items()},
+    "per_class": {c: {k: round(float(report[c][k]), 3) for k in ("precision", "recall", "f1-score")} | {"support": int(report[c]["support"])}
+                  for c in le.classes_},
+    "confusion_matrix": confusion_matrix(y, pred).tolist(),
+    "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    "sklearn": sklearn.__version__, "model_size_mb": size_mb, "clips": int(len(y)),
+}
+json.dump(meta, open(os.path.join(args.out, "model_meta.json"), "w"), indent=1)
+summary = (f"Dataset: {args.dataset_name}  |  model: {best}  |  features: {V2}\n"
+           f"10-fold mean accuracy: {meta['accuracy_mean']:.4f} (+/- {meta['accuracy_std']:.4f})\n"
+           f"Candidates: {meta['candidates']}\nModel size: {size_mb} MB\n\n"
+           + classification_report(y, pred, target_names=le.classes_, zero_division=0))
+open(os.path.join(args.out, "metrics.txt"), "w").write(summary)
+print("\n" + summary)
