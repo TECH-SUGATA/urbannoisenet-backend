@@ -18,6 +18,8 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
 import db
+import firebase_auth
+from fastapi.concurrency import run_in_threadpool
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -161,6 +163,8 @@ class Login(BaseModel):
 # ---------- routes ----------
 @router.post("/signup", status_code=201)
 async def signup(body: Signup):
+    if firebase_auth.enabled():
+        raise HTTPException(403, "Sign up with Firebase (the app does this for you).")
     await _ready()
     if body.role == "officer":
         expected = os.getenv("OFFICER_CODE", "")
@@ -199,20 +203,52 @@ async def login(body: Login, request: Request):
 
 @router.get("/me")
 async def me(authorization: str | None = Header(None)):
-    await _ready()
-    token = (authorization or "").removeprefix("Bearer ").strip()
-    try:
-        claims = jwt.decode(token, _secret(), algorithms=["HS256"])
-        uid = int(claims["sub"])
-    except Exception:
+    user = await user_from_header(authorization)
+    if not user:
         raise HTTPException(401, "Please log in again.")
-    rows = await _query("SELECT id, name, email, role FROM users WHERE id = ?", [uid])
-    if not rows:
-        raise HTTPException(401, "Please log in again.")
-    return {"user": public(rows[0])}
+    return {"user": public(user)}
+
+
+class OfficerCode(BaseModel):
+    code: str
+
+
+@router.post("/officer")
+async def become_officer(body: OfficerCode, request: Request, authorization: str | None = Header(None)):
+    """Turn the logged-in account into an officer account, using the access code."""
+    user = await require_user(authorization)
+    key = f"officer|{user['id']}"
+    _check_limit(key)
+    expected = os.getenv("OFFICER_CODE", "")
+    if not expected:
+        raise HTTPException(403, "Officer sign-ups are turned off.")
+    if not hmac.compare_digest(body.code.encode(), expected.encode()):
+        _fails[key].append(time.time())
+        raise HTTPException(403, "That officer access code is not correct.")
+    await _query("UPDATE users SET role = 'officer' WHERE id = ?", [user["id"]])
+    return {"user": {**public(user), "role": "officer"}}
 
 
 # ---------- dependencies for other routers ----------
+async def _firebase_user(token: str) -> dict | None:
+    """Map a verified Firebase identity to a row in our users table, creating it on first sight."""
+    claims = await run_in_threadpool(firebase_auth.verify, token)
+    if not claims:
+        return None
+    email = claims["email"].strip().lower()
+    q = "SELECT id, name, email, role FROM users WHERE email = ?"
+    rows = await _query(q, [email])
+    if not rows:
+        name = (claims.get("name") or email.split("@")[0]).strip()[:60] or "User"
+        try:  # 'firebase' is not a valid password hash, so this account can only sign in through Firebase
+            await _query("INSERT INTO users (name, email, role, password_hash, created_at) VALUES (?, ?, 'citizen', 'firebase', ?)",
+                         [name, email, datetime.now(timezone.utc).isoformat()])
+        except db.TursoError:
+            pass  # a parallel request created it first
+        rows = await _query(q, [email])
+    return rows[0] if rows else None
+
+
 async def user_from_header(authorization: str | None) -> dict | None:
     """Return the logged-in user for an Authorization header, or None if missing/invalid."""
     token = (authorization or "").removeprefix("Bearer ").strip()
@@ -222,7 +258,7 @@ async def user_from_header(authorization: str | None) -> dict | None:
     try:
         uid = int(jwt.decode(token, _secret(), algorithms=["HS256"])["sub"])
     except Exception:
-        return None
+        return await _firebase_user(token)
     rows = await _query("SELECT id, name, email, role FROM users WHERE id = ?", [uid])
     return rows[0] if rows else None
 
