@@ -1,0 +1,225 @@
+{
+ "feature_version": "rich-v2",
+ "sr": 22050,
+ "model": "hgb",
+ "classes": [
+  "air_conditioner",
+  "car_horn",
+  "children_playing",
+  "dog_bark",
+  "drilling",
+  "engine_idling",
+  "gun_shot",
+  "jackhammer",
+  "siren",
+  "street_music"
+ ],
+ "dataset": "UrbanSound8K",
+ "evaluation": "leave-one-official-fold-out",
+ "accuracy_mean": 0.7404,
+ "accuracy_std": 0.0539,
+ "fold_accuracy": [
+  0.7228,
+  0.6779,
+  0.6465,
+  0.7141,
+  0.8365,
+  0.7217,
+  0.7578,
+  0.7754,
+  0.7463,
+  0.8053
+ ],
+ "candidates": {
+  "hgb": 0.7404,
+  "rf": 0.7075
+ },
+ "per_class": {
+  "air_conditioner": {
+   "precision": 0.689,
+   "recall": 0.487,
+   "f1-score": 0.571,
+   "support": 1000
+  },
+  "car_horn": {
+   "precision": 0.894,
+   "recall": 0.828,
+   "f1-score": 0.86,
+   "support": 429
+  },
+  "children_playing": {
+   "precision": 0.748,
+   "recall": 0.837,
+   "f1-score": 0.79,
+   "support": 1000
+  },
+  "dog_bark": {
+   "precision": 0.796,
+   "recall": 0.848,
+   "f1-score": 0.821,
+   "support": 1000
+  },
+  "drilling": {
+   "precision": 0.693,
+   "recall": 0.764,
+   "f1-score": 0.727,
+   "support": 1000
+  },
+  "engine_idling": {
+   "precision": 0.607,
+   "recall": 0.649,
+   "f1-score": 0.627,
+   "support": 1000
+  },
+  "gun_shot": {
+   "precision": 0.879,
+   "recall": 0.93,
+   "f1-score": 0.904,
+   "support": 374
+  },
+  "jackhammer": {
+   "precision": 0.675,
+   "recall": 0.606,
+   "f1-score": 0.639,
+   "support": 1000
+  },
+  "siren": {
+   "precision": 0.842,
+   "recall": 0.817,
+   "f1-score": 0.83,
+   "support": 929
+  },
+  "street_music": {
+   "precision": 0.748,
+   "recall": 0.805,
+   "f1-score": 0.776,
+   "support": 1000
+  }
+ },
+ "confusion_matrix": [
+  [
+   487,
+   1,
+   30,
+   62,
+   81,
+   205,
+   3,
+   84,
+   10,
+   37
+  ],
+  [
+   2,
+   355,
+   8,
+   6,
+   22,
+   5,
+   6,
+   6,
+   1,
+   18
+  ],
+  [
+   2,
+   0,
+   837,
+   38,
+   17,
+   18,
+   6,
+   13,
+   11,
+   58
+  ],
+  [
+   6,
+   15,
+   56,
+   848,
+   11,
+   9,
+   1,
+   2,
+   25,
+   27
+  ],
+  [
+   14,
+   9,
+   8,
+   14,
+   764,
+   47,
+   25,
+   86,
+   19,
+   14
+  ],
+  [
+   109,
+   8,
+   16,
+   19,
+   47,
+   649,
+   7,
+   74,
+   29,
+   42
+  ],
+  [
+   0,
+   0,
+   0,
+   22,
+   4,
+   0,
+   348,
+   0,
+   0,
+   0
+  ],
+  [
+   78,
+   1,
+   5,
+   1,
+   139,
+   118,
+   0,
+   606,
+   23,
+   29
+  ],
+  [
+   5,
+   2,
+   49,
+   33,
+   4,
+   11,
+   0,
+   20,
+   759,
+   46
+  ],
+  [
+   4,
+   6,
+   110,
+   22,
+   14,
+   8,
+   0,
+   7,
+   24,
+   805
+  ]
+ ],
+ "created": "2026-12-22T18:31:32+00:00",
+ "sklearn": "1.6.1",
+ "model_size_mb": 5.12,
+ "clips": 8732
+}
