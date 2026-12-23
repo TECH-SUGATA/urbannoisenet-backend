@@ -31,7 +31,10 @@ def a_weighted_levels(y: np.ndarray, sr: int) -> dict:
     fast = max(1, int(round(0.125 * sr / HOP)))           # frames in 125 ms
     fast_pa = np.convolve(pa, np.ones(fast) / fast, mode="valid") if n >= fast else pa
     frame_db = 10.0 * np.log10(np.maximum(pa, 1e-12))
+    step = max(1, int(round(0.25 * sr / HOP)))            # one value per quarter second, for the level graph
+    timeline = [round(_db(float(np.mean(pa[k:k + step]))), 1) for k in range(0, n, step) if n - k >= step // 2]
     return {
+        "timeline": timeline,
         "laeq": _db(float(np.mean(pa))),
         "lamax": _db(float(np.max(fast_pa))),
         "l10": float(np.percentile(frame_db, 90)),
