@@ -100,6 +100,7 @@ def analyse(data: bytes) -> dict:
         raise HTTPException(400, "Could not read the audio. Send a WAV file.")
     if y.size < SR // 4:
         raise HTTPException(400, "The clip is too short. Record at least 1 second.")
+    y = y - float(np.mean(y))     # remove DC offset (a microphone start-up step) before measuring or classifying
 
     x = extract(y, sr, meta.get("feature_version", V1)).reshape(1, -1)
     proba = model.predict_proba(x)[0]
