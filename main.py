@@ -8,6 +8,7 @@ Endpoints
   Community: /map/cells, /events, /zones, /complaints, /analytics
 """
 import io
+import json
 import os
 
 import joblib
@@ -22,12 +23,24 @@ from fastapi.responses import JSONResponse
 import auth
 import civic
 import rules
+from features import V1, extract
+from sounds import info_for
 from acoustics import SILENCE_DBFS, a_weighted_levels
 from store import now, q, zone_at
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-model = joblib.load(os.path.join(BASE, "noise_classifier_model.pkl"))
-label_encoder = joblib.load(os.path.join(BASE, "label_encoder.pkl"))
+
+
+def load_model(directory: str):
+    """Load the classifier, its label encoder and (if present) model_meta.json written by train_model.py."""
+    m = joblib.load(os.path.join(directory, "noise_classifier_model.pkl"))
+    le = joblib.load(os.path.join(directory, "label_encoder.pkl"))
+    path = os.path.join(directory, "model_meta.json")
+    meta = json.load(open(path)) if os.path.exists(path) else {"feature_version": V1}
+    return m, le, meta
+
+
+model, label_encoder, meta = load_model(os.getenv("MODEL_DIR", BASE))
 
 SR = 22050                     # must match the sample rate used for training
 MAX_BYTES = 10 * 1024 * 1024
@@ -37,7 +50,7 @@ MIC_REF_DB = float(os.getenv("MIC_REF_DB", "94"))
 UNCERTAIN_BELOW = float(os.getenv("UNCERTAIN_BELOW", "40"))  # % confidence under which we say "not sure"
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 
-app = FastAPI(title="UrbanNoiseNet API", version="1.3.0")
+app = FastAPI(title="UrbanNoiseNet API", version="1.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
@@ -73,7 +86,10 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": app.version, "classes": classes(), "auth": auth.configured()}
+    info = {"features": meta.get("feature_version", V1), "classes": len(classes())}
+    if "accuracy_mean" in meta:      # only shown when train_model.py measured it
+        info.update(accuracy=meta["accuracy_mean"], dataset=meta.get("dataset"), evaluation=meta.get("evaluation"))
+    return {"status": "ok", "version": app.version, "classes": classes(), "auth": auth.configured(), "model": info}
 
 
 def analyse(data: bytes) -> dict:
@@ -85,8 +101,7 @@ def analyse(data: bytes) -> dict:
     if y.size < SR // 4:
         raise HTTPException(400, "The clip is too short. Record at least 1 second.")
 
-    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=40)
-    x = np.mean(mfcc.T, axis=0).reshape(1, -1)
+    x = extract(y, sr, meta.get("feature_version", V1)).reshape(1, -1)
     proba = model.predict_proba(x)[0]
     order = np.argsort(proba)[::-1]
     names = label_encoder.inverse_transform(model.classes_[order])
@@ -156,6 +171,7 @@ async def classify(
         "classification": top[0]["label"],
         "confidence": top[0]["confidence"],
         "top3": top,
+        "info": info_for(top[0]["label"]),
         "uncertain": uncertain,
         "uncertain_reason": reason,
         "level_db_est": level,        # A-weighted average level (LAeq) in dB(A), estimated
