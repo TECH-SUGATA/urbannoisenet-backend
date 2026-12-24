@@ -1,8 +1,10 @@
 """Community features: noise map, recent events, zones, complaints, officer analytics."""
+import hashlib
+import hmac
 import statistics
 from collections import Counter, defaultdict
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, field_validator
 
 import auth
@@ -50,10 +52,33 @@ async def map_cells(
 @router.get("/events", tags=["map"])
 async def events(limit: int = Query(10, ge=1, le=50)):
     rows = await q(
-        "SELECT r.ts, r.label, r.level_db, r.exceeded, r.limit_db, z.name AS zone "
+        "SELECT r.id, r.ts, r.label, r.level_db, r.exceeded, r.limit_db, z.name AS zone "
         "FROM readings r LEFT JOIN zones z ON z.id = r.zone_id ORDER BY r.ts DESC, r.id DESC LIMIT ?", [limit])
-    return {"events": [{"ts": r["ts"], "label": r["label"], "db": r["level_db"], "zone": r["zone"],
+    return {"events": [{"id": r["id"], "ts": r["ts"], "label": r["label"], "db": r["level_db"], "zone": r["zone"],
                         "limit_db": r["limit_db"], "exceeded": bool(r["exceeded"])} for r in rows]}
+
+
+@router.delete("/readings/{rid}", tags=["map"])
+async def delete_reading(rid: int, x_reading_token: str | None = Header(None), authorization: str | None = Header(None)):
+    """Delete one reading. Allowed for the device that shared it (private token) and for officers."""
+    rows = await q("SELECT id, delete_hash FROM readings WHERE id = ?", [rid])
+    if not rows:
+        raise HTTPException(404, "That reading is already gone.")
+    user = await auth.user_from_header(authorization) if authorization else None
+    owner = bool(x_reading_token and rows[0]["delete_hash"] and hmac.compare_digest(
+        hashlib.sha256(x_reading_token.encode()).hexdigest(), rows[0]["delete_hash"]))
+    if not (owner or (user and user["role"] == "officer")):
+        raise HTTPException(403, "Only the person who shared this reading, or an officer, can delete it.")
+    await q("DELETE FROM readings WHERE id = ?", [rid])
+    return {"deleted": rid}
+
+
+@router.delete("/readings", tags=["map"])
+async def delete_all_readings(_: dict = Depends(auth.require_officer)):
+    """Officer only: remove every shared reading (for example to clear test data)."""
+    n = (await q("SELECT COUNT(*) AS n FROM readings"))[0]["n"]
+    await q("DELETE FROM readings")
+    return {"deleted": n}
 
 
 # ---------- zones ----------
