@@ -7,9 +7,11 @@ Endpoints
   POST /classify  multipart form: file (WAV), optional lat, lng, share, cal_offset (see civic.py for the rest)
   Community: /map/cells, /events, /zones, /complaints, /analytics
 """
+import hashlib
 import io
 import json
 import os
+import secrets
 
 import joblib
 import librosa
@@ -50,7 +52,7 @@ MIC_REF_DB = float(os.getenv("MIC_REF_DB", "94"))
 UNCERTAIN_BELOW = float(os.getenv("UNCERTAIN_BELOW", "40"))  # % confidence under which we say "not sure"
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 
-app = FastAPI(title="UrbanNoiseNet API", version="1.5.0")
+app = FastAPI(title="UrbanNoiseNet API", version="1.6.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
@@ -165,19 +167,21 @@ async def classify(
     if zone:
         limit = rules.limit_for(zone["zone_type"], ts)
 
-    shared = False
+    shared, reading_id, reading_token = False, None, None
     if share and lat is not None and not too_quiet:
         try:
+            reading_token = secrets.token_urlsafe(16)        # only this device knows it, so only it can delete the reading
             await q(
-                "INSERT INTO readings (ts, lat, lng, level_db, peak_db, label, confidence, calibrated, zone_id, limit_db, exceeded) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO readings (ts, lat, lng, level_db, peak_db, label, confidence, calibrated, zone_id, limit_db, exceeded, delete_hash) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [ts, round(lat, 3), round(lng, 3), level, peak_est, "unknown" if uncertain else top[0]["label"],
                  top[0]["confidence"], int(cal_offset is not None), zone["id"] if zone else None, limit,
-                 int(limit is not None and level > limit)],
+                 int(limit is not None and level > limit), hashlib.sha256(reading_token.encode()).hexdigest()],
             )
+            reading_id = (await q("SELECT id FROM readings WHERE delete_hash = ?", [hashlib.sha256(reading_token.encode()).hexdigest()]))[0]["id"]
             shared = True
         except HTTPException:
-            shared = False
+            shared, reading_id, reading_token = False, None, None
 
     return {
         "classification": top[0]["label"],
@@ -203,5 +207,7 @@ async def classify(
         "zone": None if not zone else {"id": zone["id"], "name": zone["name"], "type": zone["zone_type"],
                                        "limit_db": limit, "over_by_db": round(level - limit, 1)},
         "shared": shared,
+        "reading_id": reading_id,
+        "reading_token": reading_token,
         "gps": {"lat": lat, "lng": lng},
     }
