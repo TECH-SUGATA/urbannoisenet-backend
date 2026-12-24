@@ -17,7 +17,7 @@ SCHEMA = [
       lat REAL NOT NULL, lng REAL NOT NULL,
       level_db REAL NOT NULL, peak_db REAL, label TEXT NOT NULL, confidence REAL,
       calibrated INTEGER NOT NULL DEFAULT 0,
-      zone_id INTEGER, limit_db REAL, exceeded INTEGER NOT NULL DEFAULT 0)""",
+      zone_id INTEGER, limit_db REAL, exceeded INTEGER NOT NULL DEFAULT 0, delete_hash TEXT)""",
     "CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings (ts)",
     """CREATE TABLE IF NOT EXISTS complaints (
       id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -39,6 +39,10 @@ async def q(sql: str, args=()):
         if not _ready:
             for stmt in SCHEMA:
                 await db.execute(stmt)
+            try:   # databases created before delete tokens existed get the column added once
+                await db.execute("ALTER TABLE readings ADD COLUMN delete_hash TEXT")
+            except db.TursoError:
+                pass   # already there
             _ready = True
         return await db.execute(sql, args)
     except db.TursoError:
